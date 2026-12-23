@@ -1,5 +1,6 @@
+# main.py
 import logging
-from datetime import datetime
+from datetime import datetime, date, timedelta, time as dt_time
 from html import escape
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -25,6 +26,10 @@ logging.basicConfig(
 # Примеры: socks5://127.0.0.1:10808 (v2rayN / Hiddify / SSH-туннель)
 #          http://127.0.0.1:8080   (HTTP-прокси)
 PROXY_URL = "socks5://127.0.0.1:10808"
+
+# Время отправки напоминаний (UTC). 10:00 UTC = 13:00 МСК
+REMINDER_HOUR_UTC = 10
+REMINDER_MINUTE_UTC = 0
 
 
 # ---------- Клавиатуры ----------
@@ -92,7 +97,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/cancel — отменить текущее действие\n\n"
         "1. Нажми «Записаться» и выбери дату.\n"
         "2. В меню «Мои записи» можно отменить запись.\n"
-        "3. «Список участников» покажет всех записавшихся.",
+        "3. «Список участников» покажет всех записавшихся.\n\n"
+        "🔔 За день до тренировки бот пришлёт напоминание.",
         reply_markup=get_main_menu_keyboard(),
     )
 
@@ -244,6 +250,50 @@ async def process_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
 
 
+# ---------- Напоминания ----------
+async def send_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Отправляет напоминания всем, кто записан на завтрашнюю тренировку."""
+    tomorrow = date.today() + timedelta(days=1)
+
+    # Проверяем, что завтра — день тренировки (Пн/Ср/Пт)
+    if tomorrow.weekday() not in config.TRAINING_WEEKDAYS:
+        logging.info("Напоминания: завтра нет тренировки, пропускаем.")
+        return
+
+    tomorrow_str = tomorrow.strftime("%Y-%m-%d")
+    enrollments = db.get_enrollments_by_date(tomorrow_str)
+
+    if not enrollments:
+        logging.info(f"Напоминания: на {tomorrow_str} никто не записан.")
+        return
+
+    weekdays = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+    date_label = f"{weekdays[tomorrow.weekday()]}, {tomorrow.strftime('%d.%m')}"
+
+    text = (
+        f"🔔 <b>Напоминание о тренировке</b>\n\n"
+        f"📅 Завтра: <b>{date_label}</b>\n"
+        f"🕕 Время: <b>{config.TRAINING_TIME}</b>\n"
+        f"👥 Группа: <b>{config.GROUP_NAME}</b>\n\n"
+        f"Не забудь форму и хорошее настроение! 💪"
+    )
+
+    sent = 0
+    for rec in enrollments:
+        try:
+            await context.bot.send_message(
+                chat_id=rec["user_id"],
+                text=text,
+            )
+            sent += 1
+        except Exception as e:
+            logging.warning(
+                f"Не удалось отправить напоминание user_id={rec['user_id']}: {e}"
+            )
+
+    logging.info(f"Напоминания отправлены: {sent} из {len(enrollments)}")
+
+
 # ---------- Запуск ----------
 def main() -> None:
     db.init_db()
@@ -275,6 +325,25 @@ def main() -> None:
     application.add_handler(CallbackQueryHandler(menu_list, pattern=r"^menu:list$"))
     application.add_handler(CallbackQueryHandler(process_date, pattern=r"^date:"))
     application.add_handler(CallbackQueryHandler(process_cancel, pattern=r"^cancel:"))
+
+    # --- Планировщик напоминаний ---
+    # Если job_queue недоступен — значит, не установлен пакет [job-queue].
+    if application.job_queue is None:
+        logging.warning(
+            "JobQueue недоступен! Установи: pip install \"python-telegram-bot[job-queue]\""
+        )
+    else:
+        application.job_queue.run_daily(
+            send_reminders,
+            time=dt_time(hour=REMINDER_HOUR_UTC, minute=REMINDER_MINUTE_UTC),
+            days=(0, 1, 2, 3, 4, 5, 6),  # проверка дня тренировки внутри функции
+            name="daily_reminder",
+        )
+        logging.info(
+            f"Напоминания запланированы на "
+            f"{REMINDER_HOUR_UTC:02d}:{REMINDER_MINUTE_UTC:02d} UTC "
+            f"({REMINDER_HOUR_UTC + 3:02d}:{REMINDER_MINUTE_UTC:02d} МСК)"
+        )
 
     logging.info("Бот запущен!")
     application.run_polling(allowed_updates=["message", "callback_query"])
